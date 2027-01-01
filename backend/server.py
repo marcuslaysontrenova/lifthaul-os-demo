@@ -2053,7 +2053,9 @@ def _protected_payment_routes():
     def pp_get(a, b, p):      return pp.get_transaction(_conn, a, int(p["id"]))
     def pp_ledger(a, b, p):   return {"id": pp.append_ledger(_conn, a, int(p["id"]), b["event"],
                                       b["amount"], b.get("reason"), b.get("reverses_entry_id"))}
-    def pp_reconcile(a, b, p): core.require(a, "marketplace.payment.reconcile") if core.can(a, "marketplace.payment.reconcile") else core.require(a, "marketplace.trust.view"); return pp.reconcile(_conn, int(p["id"]))
+    def pp_reconcile(a, b, p):
+        core.require(a, "marketplace.payment.reconcile") if core.can(a, "marketplace.payment.reconcile") else core.require(a, "marketplace.trust.view")
+        return pp.reconcile(_conn, int(p["id"]), actor=a)
     def pp_daily(a, b, p):    return pp.daily_reconciliation(_conn, a)
     def pp_queues(a, b, p):   return pp.finance_queues(_conn, a)
     def pp_integrity(a, b, p): core.require(a, "marketplace.payment.view") if core.can(a, "marketplace.payment.view") else core.require(a, "marketplace.trust.view"); return pp.run_integrity(_conn)

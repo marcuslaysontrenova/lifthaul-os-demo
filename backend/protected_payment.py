@@ -242,25 +242,39 @@ def _tx(conn, actor, tx_id):
 # --------------------------------------------------------------------------- #
 def append_ledger(conn, actor, tx_id, event, amount, reason=None, reverses_entry_id=None,
                   provider_event=None):
+    if actor is None:
+        raise core.ForbiddenError("authorized payment operator required")
+    core.require(actor, "marketplace.payment.manage")
+    tx = _tx(conn, actor, tx_id)
     if event not in LEDGER_EVENTS:
         raise core.ValidationError(f"invalid ledger event '{event}'")
+    if (event == "reversal") != (reverses_entry_id is not None):
+        raise core.ValidationError("reversal must identify an original ledger entry")
+    if reverses_entry_id is not None:
+        original = conn.execute("SELECT * FROM mkt_protected_ledger WHERE id=? AND tx_id=?",
+                                (reverses_entry_id, tx_id)).fetchone()
+        if original is None:
+            raise core.NotFoundError("ledger entry not found")
+        tenant.guard(actor, original)
     cur = conn.execute(
-        "INSERT INTO mkt_protected_ledger(tx_id,event,amount,currency,reverses_entry_id,reason,"
-        "provider_event,actor_id,correlation_id,created_at) VALUES(?,?,?,'PHP',?,?,?,?,?,?)",
-        (tx_id, event, amount, reverses_entry_id, reason, provider_event,
-         (actor or {}).get("id"), core.correlation_id(), _now()))
+        "INSERT INTO mkt_protected_ledger(tenant_id,tx_id,event,amount,currency,reverses_entry_id,reason,"
+        "provider_event,actor_id,correlation_id,created_at) VALUES(?,?,?,?,'PHP',?,?,?,?,?,?)",
+        (tx["tenant_id"], tx_id, event, amount, reverses_entry_id, reason, provider_event,
+         actor["id"], core.correlation_id(), _now()))
     lid = cur.lastrowid
-    tenant.stamp(conn, actor, "mkt_protected_ledger", lid)
     conn.commit()
     return lid
 
 
 def reverse_ledger_entry(conn, actor, entry_id, reason):
     """A correction never edits history — it appends a reversing entry of the opposite amount."""
-    core.require(actor, "marketplace.payment.manage") if core.can(actor, "marketplace.payment.manage") else None
+    if actor is None:
+        raise core.ForbiddenError("authorized payment operator required")
+    core.require(actor, "marketplace.payment.manage")
     orig = conn.execute("SELECT * FROM mkt_protected_ledger WHERE id=?", (entry_id,)).fetchone()
     if not orig:
         raise core.NotFoundError("ledger entry not found")
+    tenant.guard(actor, orig)
     return append_ledger(conn, actor, orig["tx_id"], "reversal", -orig["amount"],
                          reason=reason, reverses_entry_id=entry_id)
 
@@ -274,8 +288,8 @@ def ledger_totals(conn, tx_id):
 # --------------------------------------------------------------------------- #
 # 11 + 18. Reconciliation: funded == released + refunded + protected + fees. Diff must be 0.
 # --------------------------------------------------------------------------- #
-def reconcile(conn, tx_id):
-    t = _tx(conn, None, tx_id)
+def reconcile(conn, tx_id, *, actor=None):
+    t = _tx(conn, actor, tx_id)
     lt = ledger_totals(conn, tx_id)
     funded = lt.get("funding", 0) + lt.get("reversal", 0) if False else lt.get("funding", 0)
     released = lt.get("release", 0)
@@ -313,7 +327,9 @@ def daily_reconciliation(conn, actor=None):
 def transition(conn, actor, tx_id, to_state, *, reason=None, evidence=None, payout_account_id=None,
                job_value=None, funding_confirmed=None, funds_protected=None, milestone_verified=None,
                pod_ok=None, approvals_complete=True):
-    core.require(actor, "marketplace.payment.manage") if core.can(actor, "marketplace.payment.manage") else core.require(actor, "marketplace.trust.view")
+    if actor is None:
+        raise core.ForbiddenError("authorized payment operator required")
+    core.require(actor, "marketplace.payment.manage")
     t = _tx(conn, actor, tx_id)
     frm = t["state"]
     if to_state not in STATES + EXCEPTION_STATES:

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 
 import core
 import tenant
@@ -256,6 +257,14 @@ def append_ledger(conn, actor, tx_id, event, amount, reason=None, reverses_entry
         if original is None:
             raise core.NotFoundError("ledger entry not found")
         tenant.guard(actor, original)
+        if (original["tenant_id"] != tx["tenant_id"]
+                or original["event"] == "reversal"):
+            raise core.ValidationError("reversal requires a non-reversal entry in the parent tenant")
+        if not _finite_amount(amount) or not _finite_amount(original["amount"]) or amount != -original["amount"]:
+            raise core.ValidationError("reversal amount must exactly negate its original entry")
+        if conn.execute("SELECT id FROM mkt_protected_ledger WHERE tx_id=? AND reverses_entry_id=?",
+                        (tx_id, reverses_entry_id)).fetchone() is not None:
+            raise core.ConflictError("entry already reversed")
     cur = conn.execute(
         "INSERT INTO mkt_protected_ledger(tenant_id,tx_id,event,amount,currency,reverses_entry_id,reason,"
         "provider_event,actor_id,correlation_id,created_at) VALUES(?,?,?,?,'PHP',?,?,?,?,?,?)",
@@ -279,10 +288,58 @@ def reverse_ledger_entry(conn, actor, entry_id, reason):
                          reason=reason, reverses_entry_id=entry_id)
 
 
+def _finite_amount(value):
+    """Reject booleans, non-numerics and non-finite values without coercion."""
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _ledger_projection(conn, tx_id, parent_tenant):
+    """Apply each valid full reversal only to its original event category.
+
+    Keep immutable rows intact. Invalid or repeated legacy corrections are
+    flagged instead of being silently netted; settlement must fail closed.
+    """
+    rows = conn.execute(
+        "SELECT id,tenant_id,event,amount,currency,reverses_entry_id "
+        "FROM mkt_protected_ledger WHERE tx_id=? ORDER BY id", (tx_id,)).fetchall()
+    originals, reversed_ids, totals, errors = {}, set(), {}, 0
+    for row in rows:
+        entry_id, event, amount = row["id"], row["event"], row["amount"]
+        if (row["tenant_id"] != parent_tenant or event not in LEDGER_EVENTS
+                or not _finite_amount(amount)):
+            errors += 1
+            continue
+        if event == "reversal":
+            ref = row["reverses_entry_id"]
+            orig = originals.get(ref)
+            if (orig is None or ref in reversed_ids or orig["currency"] != row["currency"]
+                    or amount != -orig["amount"]):
+                errors += 1
+                continue
+            event = orig["event"]
+            reversed_ids.add(ref)
+        elif row["reverses_entry_id"] is not None:
+            errors += 1
+            continue
+        else:
+            originals[entry_id] = row
+        value = totals.get(event, 0) + amount
+        if not _finite_amount(value):
+            errors += 1
+            continue
+        totals[event] = value
+    return totals, errors
+
+
 def ledger_totals(conn, tx_id):
-    rows = conn.execute("SELECT event, SUM(amount) s FROM mkt_protected_ledger WHERE tx_id=? GROUP BY event",
-                        (tx_id,)).fetchall()
-    return {r["event"]: (r["s"] or 0) for r in rows}
+    tx = _tx(conn, None, tx_id)
+    totals, errors = _ledger_projection(conn, tx_id, tx["tenant_id"])
+    if errors:
+        raise core.ConflictError("ledger integrity requires finance review")
+    return totals
 
 
 # --------------------------------------------------------------------------- #
@@ -290,8 +347,8 @@ def ledger_totals(conn, tx_id):
 # --------------------------------------------------------------------------- #
 def reconcile(conn, tx_id, *, actor=None):
     t = _tx(conn, actor, tx_id)
-    lt = ledger_totals(conn, tx_id)
-    funded = lt.get("funding", 0) + lt.get("reversal", 0) if False else lt.get("funding", 0)
+    lt, integrity_errors = _ledger_projection(conn, tx_id, t["tenant_id"])
+    funded = lt.get("funding", 0)
     released = lt.get("release", 0)
     refunded = lt.get("refund", 0)
     fees = lt.get("platform_fee", 0) + lt.get("provider_fee", 0) + lt.get("tax", 0)
@@ -299,7 +356,9 @@ def reconcile(conn, tx_id, *, actor=None):
     rec = tc.reconcile_ledger(funded, released, refunded, max(0.0, remaining), fees)
     return {"tx_id": tx_id, "funded": funded, "released": released, "refunded": refunded,
             "fees": fees, "remaining_protected": remaining, "difference": rec["difference"],
-            "balanced": rec["balanced"], "flag": rec["flag"], "state": t["state"]}
+            "balanced": rec["balanced"] and not integrity_errors,
+            "flag": "LEDGER_INTEGRITY_ERROR" if integrity_errors else rec["flag"],
+            "ledger_integrity_errors": integrity_errors, "state": t["state"]}
 
 
 def daily_reconciliation(conn, actor=None):
@@ -410,10 +469,15 @@ def get_transaction(conn, actor, tx_id):
 
 
 def run_integrity(conn):
-    """No mutable-history corruption: reversal entries must reference an original entry."""
+    """Detect malformed and orphaned immutable ledger rows without rewriting them."""
     bad = conn.execute("SELECT COUNT(*) c FROM mkt_protected_ledger WHERE event='reversal'"
                        " AND reverses_entry_id IS NULL").fetchone()["c"]
-    return {"reversals_without_origin": bad, "ok": bad == 0}
+    orphaned = conn.execute("SELECT COUNT(*) c FROM mkt_protected_ledger l "
+                            "LEFT JOIN mkt_protected_tx t ON t.id=l.tx_id WHERE t.id IS NULL").fetchone()["c"]
+    txs = conn.execute("SELECT id,tenant_id FROM mkt_protected_tx").fetchall()
+    errors = sum(_ledger_projection(conn, t["id"], t["tenant_id"])[1] for t in txs)
+    return {"reversals_without_origin": bad, "ledger_integrity_errors": errors,
+            "orphaned_ledger_rows": orphaned, "ok": not (bad or errors or orphaned)}
 
 
 # --------------------------------------------------------------------------- #

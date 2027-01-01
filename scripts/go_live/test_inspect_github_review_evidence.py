@@ -19,5 +19,39 @@ class ReviewSourceTests(unittest.TestCase):
         self.assertFalse(x["reviewer_independence_verified"])
     def test_head_mismatch_blocks(self):
         self.assertEqual(screen_reviews(pr(),[review()],"b"*40)["reason"],"HEAD_IDENTITY_MISMATCH")
+PR = {'number': 77, 'head': {'sha': SHA}, 'user': {'login': 'author'}}
+
+def ordered_review(id_, state, timestamp, login='reviewer', sha=SHA):
+    return {'id': id_, 'state': state, 'commit_id': sha,
+            'submitted_at': timestamp, 'user': {'login': login, 'type': 'User'}}
+
+class ExactHeadReviewSupersession(unittest.TestCase):
+    def test_later_changes_requested_supersedes_earlier_approval(self):
+        approved = ordered_review(100, 'APPROVED', '2026-12-20T10:00:00Z')
+        requested = ordered_review(101, 'CHANGES_REQUESTED', '2026-12-20T11:00:00Z')
+        for records in ([approved, requested], [requested, approved]):
+            with self.subTest(reverse=records[0]['id'] == 101):
+                out = screen_reviews(PR, records, SHA)
+                self.assertEqual(out['exact_head_review_candidates'], [])
+                self.assertEqual(out['reason'], 'NO_EXACT_HEAD_APPROVED_REVIEW')
+                self.assertFalse(out['reviewer_independence_verified'])
+
+    def test_later_approval_and_comment_remain_candidate_not_authorization(self):
+        changes = ordered_review(100, 'CHANGES_REQUESTED', '2026-12-20T10:00:00Z')
+        approved = ordered_review(101, 'APPROVED', '2026-12-20T11:00:00Z')
+        comment = ordered_review(102, 'COMMENTED', '2026-12-20T12:00:00Z')
+        out = screen_reviews(PR, [comment, approved, changes], SHA)
+        self.assertEqual([x['review_id'] for x in out['exact_head_review_candidates']], [101])
+        self.assertEqual(out['result'], 'BLOCKED')
+        self.assertFalse(out['reviewer_independence_verified'])
+
+    def test_other_reviewer_decision_does_not_erase_candidate(self):
+        approved = ordered_review(100, 'APPROVED', '2026-12-20T10:00:00Z')
+        another = ordered_review(101, 'CHANGES_REQUESTED', '2026-12-20T11:00:00Z', 'another')
+        out = screen_reviews(PR, [approved, another], SHA)
+        self.assertEqual([x['review_id'] for x in out['exact_head_review_candidates']], [100])
+        self.assertFalse(out['reviewer_independence_verified'])
+
+
 if __name__=="__main__":
     unittest.main()

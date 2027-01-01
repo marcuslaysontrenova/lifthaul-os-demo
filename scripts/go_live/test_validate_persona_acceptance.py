@@ -51,5 +51,23 @@ class Gate5EvidenceContract(unittest.TestCase):
         p["live_funds_enabled"] = True
         self.assertFalse(valid(p, SHA))
 
+class SchemaVersionProof(unittest.TestCase):
+    def test_invalid_schema_version_never_qualifies_as_complete_proof(self):
+        # /readyz emits the migration ledger's integer version. Boolean values,
+        # containers, floating values and strings are not verified versions.
+        for bad in (True,False,-1,0,1.5,27.0,'27','unknown',' ',[],{},None):
+            with self.subTest(schema_version=bad):
+                evidence=sample()
+                evidence['schema_version']=bad
+                self.assertFalse(valid(evidence,SHA))
+
+    def test_positive_integer_schema_version_with_other_controls_valid(self):
+        for version in (1,27,123):
+            with self.subTest(schema_version=version):
+                evidence=sample()
+                evidence['schema_version']=version
+                self.assertTrue(valid(evidence,SHA))
+
+
 if __name__ == "__main__":
     unittest.main()

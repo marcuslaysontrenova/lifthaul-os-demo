@@ -5,6 +5,7 @@ A real APPROVED review on the final SHA is necessary, but never sufficient
 to certify independence, human identity or authorization for production.
 """
 import argparse
+from datetime import datetime
 import json
 import re
 import urllib.request
@@ -18,14 +19,40 @@ def screen_reviews(pr, reviews, expected_sha):
     if not isinstance(pr,dict) or pr.get("number")!=PR or pr.get("head",{}).get("sha")!=expected_sha:
         return {"result":"BLOCKED","reason":"HEAD_IDENTITY_MISMATCH"}
     author=(pr.get("user") or {}).get("login")
+    author=author.casefold() if isinstance(author,str) else None
     candidates=[]
+    # GitHub review history is not a set of current approvals. A later decisive
+    # review supersedes an earlier one; comments do not replace a decision.
+    latest={}
+    ambiguous=set()
     for review in reviews if isinstance(reviews,list) else []:
-        user=(review.get("user") or {}).get("login")
-        if (review.get("state")=="APPROVED" and review.get("commit_id")==expected_sha
-                and user and user!=author and not (review.get("user") or {}).get("type")=="Bot"):
-            candidates.append({"review_id":review.get("id"),"reviewer":user,
-                               "submitted_at":review.get("submitted_at"),
-                               "review_commit":expected_sha})
+        if not isinstance(review,dict) or review.get("state") not in ("APPROVED","CHANGES_REQUESTED","DISMISSED"):
+            continue
+        identity=review.get("user")
+        if not isinstance(identity,dict) or not isinstance(identity.get("login"),str):
+            continue
+        user=identity["login"].casefold()
+        if not user or identity.get("type")=="Bot" or user==author:
+            continue
+        try:
+            submitted=datetime.fromisoformat(review["submitted_at"].replace("Z","+00:00"))
+            review_id=review["id"]
+            if submitted.tzinfo is None or type(review_id) is not int or review_id<=0:
+                raise ValueError("invalid review order")
+        except (KeyError, ValueError, TypeError, AttributeError):
+            ambiguous.add(user)
+            continue
+        order=(submitted,review_id)
+        previous=latest.get(user)
+        if previous is None or order>previous[0]:
+            latest[user]=(order,review)
+        elif order==previous[0] and review!=previous[1]:
+            ambiguous.add(user)
+    for user,(_,review) in latest.items():
+        if (author and user not in ambiguous and review.get("state")=="APPROVED"
+                and review.get("commit_id")==expected_sha):
+            candidates.append({"review_id":review["id"],"reviewer":review["user"]["login"],
+                               "submitted_at":review["submitted_at"],"review_commit":expected_sha})
     return {"result":"BLOCKED","reason":"INDEPENDENT_HUMAN_ELIGIBILITY_PENDING"
             if candidates else "NO_EXACT_HEAD_APPROVED_REVIEW",
             "exact_head_review_candidates":candidates,

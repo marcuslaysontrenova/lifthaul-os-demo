@@ -77,6 +77,11 @@ CREATE TABLE IF NOT EXISTS mkt_protected_ledger(
   reverses_entry_id INTEGER, reason TEXT, provider_event TEXT,
   actor_id INTEGER, correlation_id TEXT, created_at TEXT NOT NULL);
 
+-- Atomic idempotency key for newly written full reversals. Additive schema:
+-- do not rewrite historical ledger rows or fail boot on legacy duplicates.
+CREATE TABLE IF NOT EXISTS mkt_protected_reversal_claims(
+  id INTEGER PRIMARY KEY);
+
 CREATE TABLE IF NOT EXISTS mkt_protected_state_log(
   id INTEGER PRIMARY KEY, tx_id INTEGER NOT NULL, from_state TEXT, to_state TEXT,
   reason TEXT, actor_id INTEGER, correlation_id TEXT, at TEXT NOT NULL);
@@ -265,12 +270,32 @@ def append_ledger(conn, actor, tx_id, event, amount, reason=None, reverses_entry
         if conn.execute("SELECT id FROM mkt_protected_ledger WHERE tx_id=? AND reverses_entry_id=?",
                         (tx_id, reverses_entry_id)).fetchone() is not None:
             raise core.ConflictError("entry already reversed")
-    cur = conn.execute(
-        "INSERT INTO mkt_protected_ledger(tenant_id,tx_id,event,amount,currency,reverses_entry_id,reason,"
-        "provider_event,actor_id,correlation_id,created_at) VALUES(?,?,?,?,'PHP',?,?,?,?,?,?)",
-        (tx["tenant_id"], tx_id, event, amount, reverses_entry_id, reason, provider_event,
-         actor["id"], core.correlation_id(), _now()))
-    lid = cur.lastrowid
+    # The legacy check above detects historical reversals, but is not atomic
+    # across connections. A unique original-entry claim is reserved in the
+    # same transaction as the immutable correction, not in a separate commit.
+    reversal = reverses_entry_id is not None
+    if reversal:
+        conn.execute("SAVEPOINT pp_reversal")
+    try:
+        if reversal:
+            claim = conn.execute(
+                "INSERT INTO mkt_protected_reversal_claims(id) VALUES(?) ON CONFLICT(id) DO NOTHING",
+                (reverses_entry_id,))
+            if claim.rowcount != 1:
+                raise core.ConflictError("entry already reversed")
+        cur = conn.execute(
+            "INSERT INTO mkt_protected_ledger(tenant_id,tx_id,event,amount,currency,reverses_entry_id,reason,"
+            "provider_event,actor_id,correlation_id,created_at) VALUES(?,?,?,?,'PHP',?,?,?,?,?,?)",
+            (tx["tenant_id"], tx_id, event, amount, reverses_entry_id, reason, provider_event,
+             actor["id"], core.correlation_id(), _now()))
+        lid = cur.lastrowid
+    except Exception:
+        if reversal:
+            conn.execute("ROLLBACK TO SAVEPOINT pp_reversal")
+            conn.execute("RELEASE SAVEPOINT pp_reversal")
+        raise
+    if reversal:
+        conn.execute("RELEASE SAVEPOINT pp_reversal")
     conn.commit()
     return lid
 

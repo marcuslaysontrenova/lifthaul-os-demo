@@ -67,6 +67,14 @@ jobs:
         with: { python-version: "3.12" }
       - run: pip install psycopg2-binary
 
+      - name: Protected-payment reversal concurrency (disposable local PostgreSQL)
+        working-directory: backend
+        env:
+          APP_ENV: test
+        run: |
+          test -n "$DATABASE_URL"
+          LH_TEST_LOCAL_POSTGRES_DSN="${DATABASE_URL/localhost/127.0.0.1}" python -m unittest -v test_protected_payment_reversal_concurrency.PostgreSQLReversalConcurrency test_protected_payment_reversal_concurrency.PostgreSQLClaimAdapterContract
+
       - name: Gate 1 — migrate schema on PostgreSQL
         working-directory: backend
         run: python migrate.py

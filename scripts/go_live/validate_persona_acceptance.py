@@ -31,7 +31,8 @@ def valid(evidence: object, release_sha: str) -> bool:
             or evidence.get("observed_release_sha") != release_sha
             or not isinstance(evidence.get("deployment_id"), str)
             or not evidence["deployment_id"].strip()
-            or evidence.get("schema_version") in (None, "", 0)
+            or type(evidence.get("schema_version")) is not int
+            or evidence["schema_version"] <= 0
             or evidence.get("personas_required") != 11
             or evidence.get("personas_passed") != 11
             or evidence.get("sessions_revoked") != 10

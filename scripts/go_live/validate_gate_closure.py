@@ -31,15 +31,24 @@ G6 = (
     "operations_human_signoff", "independent_recovery_witness_signoff",
 )
 HUMAN = {x for x in G5 + G6 if any(k in x for k in ("human_", "approved", "authorization", "attestation", "independent_"))}
+# "attested" is not matched by "attestation"; its evidence is human-only.
+HUMAN.add("protected_personas_attested")
 # Evidence is a machine-readable index of reviewed artifacts, not a signatory.
 # All HUMAN items remain BLOCKED until independently checked by the operator.
 def validate(data, release_sha):
-    if not isinstance(data, dict) or not SHA.fullmatch(release_sha):
+    if (not isinstance(data, dict) or not isinstance(release_sha, str)
+            or not SHA.fullmatch(release_sha)):
         return {"result": "FAIL", "reason": "INVALID_INPUT"}
-    identity = data.get("identity") or {}
-    if identity.get("release_sha") != release_sha or not identity.get("deployment_id"):
+    identity = data.get("identity")
+    if not isinstance(identity, dict):
         return {"result": "BLOCKED", "reason": "BLOCKED_RELEASE_IDENTITY_MISMATCH"}
-    items = data.get("criteria") or {}
+    deployment_id = identity.get("deployment_id")
+    if (identity.get("release_sha") != release_sha
+            or not isinstance(deployment_id, str) or not deployment_id.strip()):
+        return {"result": "BLOCKED", "reason": "BLOCKED_RELEASE_IDENTITY_MISMATCH"}
+    items = data.get("criteria", {})
+    if not isinstance(items, dict):
+        return {"result": "BLOCKED", "reason": "MISSING_OR_INVALID_EVIDENCE"}
     output = {}
     for gate, required in (("gate5", G5), ("gate6", G6)):
         results = {}
